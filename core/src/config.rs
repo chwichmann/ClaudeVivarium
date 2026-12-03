@@ -58,6 +58,21 @@ other_monitors = theme
 # true = on a busy computer lower the frame rate (25 -> 20 -> 15 fps) so the animation stays even and
 # leaves CPU to your work; it goes back up when the computer calms down. false = always full speed.
 adaptive_fps = true
+
+[remote]
+# Also show the Claude Code sessions of other computers, read over SSH. Each host is a name from
+# ~/.ssh/config (or user@host); the login must work without a password prompt (a key without
+# passphrase, best one that is limited to this command - see the README). Comma-separated.
+#   hosts = sunserver, netdocs-agent@sunserver
+hosts =
+
+# The SSH key for these connections (empty = what ~/.ssh/config and ssh choose).
+#   identity = ~/.ssh/claude_vivarium_ed25519
+identity =
+
+# What runs on the other computer. Empty = claude-vivarium-rs from ~/.local/bin or the PATH.
+# A forced command in the server's authorized_keys replaces this anyway.
+command =
 ";
 
 /// Which monitors show the vivarium (the others stay black).
@@ -92,6 +107,12 @@ pub struct Config {
     /// true = further monitors show another theme; false = black
     pub other_monitors_theme: bool,
     pub adaptive_fps: bool,
+    /// [remote] hosts: SSH targets whose sessions are shown too
+    pub remote_hosts: Vec<String>,
+    /// [remote] command: what runs there (empty = the default)
+    pub remote_command: String,
+    /// [remote] identity: SSH key file (empty = ssh's choice)
+    pub remote_identity: String,
 }
 
 impl Default for Config {
@@ -107,6 +128,9 @@ impl Default for Config {
             monitors: Monitors::All,
             other_monitors_theme: true,
             adaptive_fps: true,
+            remote_hosts: Vec::new(),
+            remote_command: String::new(),
+            remote_identity: String::new(),
         }
     }
 }
@@ -197,6 +221,22 @@ pub fn parse(text: &str) -> Config {
     }
     if let Some(v) = sec.get("theme_minutes").and_then(|v| v.parse::<f64>().ok()) {
         cfg.theme_minutes = v;
+    }
+    let remote = parse_section(text, "remote");
+    if let Some(v) = remote.get("hosts") {
+        let mut hosts: Vec<String> = Vec::new();
+        for h in v.split([',', ' ']).map(str::trim).filter(|h| !h.is_empty()) {
+            if !hosts.iter().any(|x| x == h) {
+                hosts.push(h.to_string());
+            }
+        }
+        cfg.remote_hosts = hosts;
+    }
+    if let Some(v) = remote.get("command") {
+        cfg.remote_command = v.trim().to_string();
+    }
+    if let Some(v) = remote.get("identity") {
+        cfg.remote_identity = v.trim().to_string();
     }
     cfg
 }

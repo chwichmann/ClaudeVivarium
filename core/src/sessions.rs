@@ -138,7 +138,18 @@ pub fn home_dir() -> PathBuf {
     h.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+static CLAUDE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Read the sessions from this folder instead of `$CLAUDE_CONFIG_DIR` or `~/.claude`
+/// (`sessions --claude-dir`, e.g. for a forced SSH command). Only the first call counts.
+pub fn set_claude_dir(dir: PathBuf) {
+    let _ = CLAUDE_DIR.set(dir);
+}
+
 fn claude_dir() -> PathBuf {
+    if let Some(d) = CLAUDE_DIR.get() {
+        return d.clone();
+    }
     match std::env::var("CLAUDE_CONFIG_DIR") {
         Ok(v) if !v.is_empty() => {
             if let Some(rest) = v.strip_prefix("~") {
@@ -611,6 +622,150 @@ pub fn to_json(list: &[Rc<Session>]) -> String {
     serde_json::to_string_pretty(&arr).unwrap_or_default()
 }
 
+// --------------------------------------------------------------------------- remote stream
+
+/// One line of `sessions --stream`: the sender's clock and every session with all fields, so another
+/// computer can show them (see `parse_stream`).
+pub fn stream_line(list: &[Rc<Session>]) -> String {
+    let arr: Vec<Value> = list
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id, "pid": s.pid, "name": s.name, "cwd": s.cwd, "status": s.status,
+                "state": s.state.as_str(), "background": s.background, "bg_task": s.bg_task,
+                "subagents": s.subagents.iter().map(|a| [&a.id, &a.kind, &a.description]).collect::<Vec<_>>(),
+                "waiting_for": s.waiting_for, "since": s.since, "started": s.started,
+                "tool": s.tool, "tool_detail": s.tool_detail, "last_text": s.last_text,
+                "prompt": s.prompt, "tool_events": s.tool_events,
+            })
+        })
+        .collect();
+    serde_json::json!({ "v": 1, "now": now(), "sessions": arr }).to_string()
+}
+
+/// A stream line that says why there are no sessions (the other side could not read them).
+pub fn error_line(message: &str) -> String {
+    serde_json::json!({ "v": 1, "now": now(), "error": message }).to_string()
+}
+
+/// The error of an `error_line`, if `line` is one.
+pub fn stream_error(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    v.get("error").and_then(Value::as_str).map(str::to_string)
+}
+
+/// A `stream_line` read back from a file, with "now" set to this moment (the session times stay as
+/// they are - both are this computer's clock). None if it is older than `max_age` seconds or not one.
+pub fn restamp(text: &str, max_age: f64) -> Option<String> {
+    let mut v: Value = serde_json::from_str(text.trim()).ok()?;
+    let written = v.get("now")?.as_f64()?;
+    v.get("sessions")?.as_array()?;
+    if now() - written > max_age {
+        return None;
+    }
+    v["now"] = serde_json::json!(now());
+    Some(v.to_string())
+}
+
+/// What `share` keeps in `path` - one file, or a folder with one `<user>/sessions.json` per user,
+/// merged - as one stream line, or an error line when nothing fresh is there.
+pub fn read_shared(path: &Path, max_age: f64) -> String {
+    let files: Vec<PathBuf> = if path.is_dir() {
+        let mut f: Vec<PathBuf> = fs::read_dir(path)
+            .map(|rd| rd.flatten().map(|e| e.path().join("sessions.json")).filter(|p| p.is_file()).collect())
+            .unwrap_or_default();
+        f.sort();
+        f
+    } else {
+        vec![path.to_path_buf()]
+    };
+    if files.is_empty() {
+        return error_line(&format!("no share service writes to {} (claude-vivarium-share@USER)", path.display()));
+    }
+    let (mut all, mut problems) = (Vec::new(), Vec::new());
+    for f in &files {
+        let fresh = fs::read_to_string(f).map_err(|e| e.to_string()).and_then(|t| {
+            restamp(&t, max_age).ok_or_else(|| "the share service has stopped (claude-vivarium-share@USER)".to_string())
+        });
+        match fresh.ok().and_then(|l| serde_json::from_str::<Value>(&l).ok()) {
+            Some(Value::Object(mut o)) => {
+                if let Some(Value::Array(list)) = o.remove("sessions") {
+                    all.extend(list);
+                }
+            }
+            _ => problems.push(format!("{}: stopped or unreadable", f.display())),
+        }
+    }
+    if all.is_empty() && !problems.is_empty() {
+        return error_line(&problems.join("; "));
+    }
+    serde_json::json!({ "v": 1, "now": now(), "sessions": all }).to_string()
+}
+
+fn state_named(name: &str) -> State {
+    match name {
+        "working" => State::Working,
+        "waiting" => State::Waiting,
+        "blocked" => State::Blocked,
+        _ => State::Idle,
+    }
+}
+
+/// The sessions of one `stream_line` from the computer `host`. Ids get the host as prefix (no clash
+/// with local sessions), names get " @host", and times are moved by the clock difference between the
+/// two computers. None = not such a line.
+pub fn parse_stream(line: &str, host: &str) -> Option<Vec<Session>> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let their_now = v.get("now")?.as_f64()?;
+    let shift = now() - their_now; // includes the transfer time - well below a second
+    let list = v.get("sessions")?.as_array()?;
+    let text = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let num = |o: &Value, k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let triple = |x: &Value| -> Option<(String, String, String)> {
+        let a = x.as_array()?;
+        let t = |i: usize| a.get(i).and_then(Value::as_str).unwrap_or("").to_string();
+        Some((t(0), t(1), t(2)))
+    };
+    let mut out = Vec::new();
+    for o in list {
+        let id = text(o, "id");
+        if id.is_empty() {
+            continue;
+        }
+        let started = num(o, "started");
+        out.push(Session {
+            id: format!("{host}:{id}"),
+            pid: o.get("pid").and_then(Value::as_i64).unwrap_or(0),
+            name: format!("{} @{host}", text(o, "name")),
+            cwd: text(o, "cwd"),
+            status: text(o, "status"),
+            state: state_named(o.get("state").and_then(Value::as_str).unwrap_or("idle")),
+            background: o.get("background").and_then(Value::as_bool).unwrap_or(false),
+            bg_task: text(o, "bg_task"),
+            subagents: o
+                .get("subagents")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter().filter_map(triple).map(|(id, kind, description)| Subagent { id, kind, description }).collect()
+                })
+                .unwrap_or_default(),
+            waiting_for: text(o, "waiting_for"),
+            since: num(o, "since") + shift,
+            started: if started > 0.0 { started + shift } else { 0.0 },
+            tool: o.get("tool").and_then(Value::as_str).map(str::to_string),
+            tool_detail: text(o, "tool_detail"),
+            last_text: text(o, "last_text"),
+            prompt: text(o, "prompt"),
+            tool_events: o
+                .get("tool_events")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(triple).collect())
+                .unwrap_or_default(),
+        });
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +803,43 @@ mod tests {
         }
         assert!(seen.contains(&Look::Working) && seen.contains(&Look::Waiting));
         assert!(seen.contains(&Look::Idle) && seen.contains(&Look::Background));
+    }
+
+    #[test]
+    fn stream_round_trip() {
+        let list = demo_sessions(40.0);
+        let line = stream_line(&list);
+        assert!(!line.contains(char::from(10)));
+        let back = parse_stream(&line, "sun").unwrap();
+        assert_eq!(back.len(), list.len());
+        for (a, b) in list.iter().zip(&back) {
+            assert_eq!(b.id, format!("sun:{}", a.id));
+            assert_eq!(b.name, format!("{} @sun", a.name));
+            assert_eq!((b.state, b.background, &b.tool, &b.tool_events), (a.state, a.background, &a.tool, &a.tool_events));
+            assert_eq!(b.subagents, a.subagents);
+            assert!((b.since - a.since).abs() < 1.0);
+        }
+        // the other computer's clock is 100 s ahead: times are moved back
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let ahead = serde_json::json!({ "now": v["now"].as_f64().unwrap() + 100.0, "sessions": v["sessions"] }).to_string();
+        let b = parse_stream(&ahead, "x").unwrap();
+        assert!((b[0].since - (list[0].since - 100.0)).abs() < 1.0);
+        assert!(parse_stream("garbage", "x").is_none());
+        // through a file: restamped while fresh, refused when old, errors recognised
+        assert!(parse_stream(&restamp(&line, 15.0).unwrap(), "x").is_some());
+        assert!(restamp(&ahead.replace("\"now\":", "\"now\":-"), 15.0).is_none());
+        assert_eq!(stream_error(&error_line("stopped")).as_deref(), Some("stopped"));
+        assert!(parse_stream(&error_line("stopped"), "x").is_none());
+        assert!(stream_error(&line).is_none());
+        // a folder of shared files: merged; nothing there: an error line
+        let dir = std::env::temp_dir().join(format!("vivarium-share-test-{}", std::process::id()));
+        for (user, n) in [("a", 40.0), ("b", 80.0)] {
+            fs::create_dir_all(dir.join(user)).unwrap();
+            fs::write(dir.join(user).join("sessions.json"), stream_line(&demo_sessions(n)[..1])).unwrap();
+        }
+        assert_eq!(parse_stream(&read_shared(&dir, 15.0), "x").unwrap().len(), 2);
+        assert_eq!(parse_stream(&read_shared(&dir.join("a/sessions.json"), 15.0), "x").unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(stream_error(&read_shared(&dir, 15.0)).is_some());
     }
 }

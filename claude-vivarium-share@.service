@@ -1,0 +1,30 @@
+# Claude Vivarium: keep the Claude Code session state of user %i in /run/claude-vivarium/%i/sessions.json
+# for the screensaver of another computer (read over SSH by a member of the group claude-vivarium with
+# "claude-vivarium-rs sessions --follow ..."). Runs as %i, so that user never has to log in.
+# Installed by setup-remote.sh as /etc/systemd/system/claude-vivarium-share@.service:
+#   systemctl enable --now claude-vivarium-share@netdocs-agent
+[Unit]
+Description=Claude Vivarium - share the Claude Code session state of %i
+After=network.target
+
+[Service]
+User=%i
+Group=claude-vivarium
+ExecStart=/usr/local/bin/claude-vivarium-rs share --out /run/claude-vivarium/%i/sessions.json
+RuntimeDirectory=claude-vivarium/%i
+RuntimeDirectoryMode=0750
+UMask=0027
+Restart=always
+RestartSec=5
+# only reads ~/.claude and /proc, only writes its runtime directory
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

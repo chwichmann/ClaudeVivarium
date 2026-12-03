@@ -69,6 +69,10 @@ pub struct Options {
     pub open_picker: bool,
     /// "gpu", "cpu" or None for automatic
     pub renderer: Option<String>,
+    /// SSH targets whose sessions are shown too, and what runs there (empty = default)
+    pub remote_hosts: Vec<String>,
+    pub remote_command: String,
+    pub remote_identity: String,
 }
 
 enum Screen {
@@ -109,6 +113,7 @@ struct App {
     sink: VelloSink,
     views: Vec<View>,
     reader: Reader,
+    remote: Option<crate::remote::Remote>,
     monitor: Option<Monitor>,
     /// benchmarks: the same made-up history every time, so runs are comparable
     fake_system: Option<Rc<sysmon::SysData>>,
@@ -273,7 +278,10 @@ impl App {
 
     // ------------------------------------------------------------------ data
     fn refresh(&mut self) {
-        let data = if self.o.demo { sessions::demo_sessions(self.secs()) } else { self.reader.read() };
+        let mut data = if self.o.demo { sessions::demo_sessions(self.secs()) } else { self.reader.read() };
+        if let Some(r) = &self.remote {
+            data.extend(r.sessions());
+        }
         let system = match &self.fake_system {
             Some(f) => Some(f.clone()),
             None => self.monitor.as_mut().and_then(|m| m.get()),
@@ -771,6 +779,7 @@ pub fn run(o: Options) -> Result<(), String> {
     phase("graphics card");
     let gpu = Gpu::new();
     let reader = Reader::new();
+    let remote = if o.demo || benching { None } else { crate::remote::Remote::start(&o.remote_hosts, &o.remote_command, &o.remote_identity) };
     phase("sessions");
     log(&format!("drawing with: {why}"));
     let times: Vec<String> = phases.iter().map(|(n, t)| format!("{n} {t:.2}")).collect();
@@ -783,6 +792,7 @@ pub fn run(o: Options) -> Result<(), String> {
         sink: VelloSink::new(),
         views: Vec::new(),
         reader,
+        remote,
         monitor,
         fake_system,
         started: now,

@@ -51,7 +51,8 @@ adapters and the choice; `--renderer gpu|cpu` forces one.
 
 Claude Code writes `~/.claude/sessions/<pid>.json` (name, folder, status) for every running session, a
 transcript `~/.claude/projects/*/<sessionId>.jsonl` and, for sub-agents, `.../subagents/agent-<id>.meta.json`.
-Claude Vivarium only **reads** these files.
+Claude Vivarium only **reads** these files - on this computer, and over SSH on servers (see
+"Sessions on another computer").
 
 - **Linux (GNOME on Wayland):** GNOME has no screensaver plug-in API and does not show app windows on
   the lock screen. The idle watcher (`claude-vivarium-rs daemon`, a systemd user service) starts the
@@ -166,6 +167,53 @@ adaptive_fps = true    # lower the frame rate (25 -> 20/15 fps) while the comput
 The Windows dialog writes only the keys it shows; comments and anything else in the file stay.
 
 `deploy-config.sh laptop1 laptop2` copies `config.ini` from this folder to Ubuntu machines.
+
+## Sessions on another computer (SSH)
+
+If Claude Code runs on a server you reach over SSH, the screensaver can show those sessions too, next
+to the local ones, as `name @server`. The server does the reading (it alone can tell whether a
+session's process still runs) and sends the state as one JSON line per change; the screensaver starts
+`ssh` when it starts and reconnects if the connection drops. A server that cannot be reached shows as
+one red "no connection" creature after 20 seconds.
+
+```bash
+./setup-remote.sh sunserver netdocs-agent     # <ssh-host> <user the Claude sessions run as>
+claude-vivarium-rs sessions --remote          # check: local + remote sessions as JSON
+```
+
+The script (Linux, macOS) creates the key `~/.ssh/claude_vivarium_ed25519` without a passphrase (the
+screensaver cannot ask for one) and installs the program as `/usr/local/bin/claude-vivarium-rs` on the
+server. Then it depends on who runs Claude there:
+
+- **The user you log in as:** that user's `authorized_keys` gets the key, limited to one read-only
+  command: `restrict,command="/usr/local/bin/claude-vivarium-rs sessions --stream" ssh-ed25519 ...`.
+  Nothing else runs on the server - sshd starts the reader when the screensaver connects.
+- **Another user, e.g. a service user without login** (needs sudo once, for the setup): the system
+  service `claude-vivarium-share@<user>` (`claude-vivarium-share@.service`) runs *as that user* from
+  boot on, without any login, and keeps the session state in `/run/claude-vivarium/<user>/sessions.json`
+  - readable only by the group `claude-vivarium`, which your login user joins. Your login's
+  `authorized_keys` gets the key limited to
+  `restrict,command="/usr/local/bin/claude-vivarium-rs sessions --follow /run/claude-vivarium"`, which
+  sends the state of every shared user on that server. A further user: run the script again for it.
+  The service is sandboxed (read-only file system and home, no network, no privileges).
+
+Either way the key gives no shell, no forwarding and no terminal: it can only read the session state.
+If Claude runs with `CLAUDE_CONFIG_DIR`, add `--claude-dir DIR` to the command in `authorized_keys`
+or to `ExecStart` of the service.
+
+In the settings:
+
+```ini
+[remote]
+hosts = sunserver                      # ssh targets (Host names or user@host), comma-separated
+identity = ~/.ssh/claude_vivarium_ed25519
+command =                              # what runs there; a forced command in authorized_keys wins
+```
+
+Prompts and answers travel over the (encrypted) SSH connection; `hide_text = true` keeps them off the
+screen. `--no-remote` starts the screensaver without the remote hosts. Undo: delete the
+`claude-vivarium` line from `~/.ssh/authorized_keys` on the server and, if used,
+`sudo systemctl disable --now claude-vivarium-share@<user>`.
 
 ## Layout
 

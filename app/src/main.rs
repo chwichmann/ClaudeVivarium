@@ -3,7 +3,9 @@
 //!   run [--windowed] [--demo] [--themes x] ...   the screensaver (full screen, locks on input)
 //!   daemon [--idle N] [--now]                    idle watcher: starts the screensaver, records CPU/memory
 //!   selftest [--out DIR]                         checks + PNGs of every theme
-//!   sessions [--demo] [--watch]                  print the session state as JSON
+//!   sessions [--demo] [--watch] [--remote]       print the session state as JSON
+//!   sessions --stream [--claude-dir DIR]         one JSON line per change, for another computer (SSH)
+//!   share --out FILE / sessions --follow FILE    the same through a file (sessions of another user)
 //!   render ...                                   render themes to PNG files without a window
 //!   bench --theme x --seconds 30                 measure CPU use and frame times in a real window
 //! Windows also understands the screen saver switches /s, /p <hwnd>, /c and --install, --uninstall,
@@ -14,6 +16,7 @@ mod args;
 mod cpu;
 mod gpu;
 mod platform;
+mod remote;
 mod render;
 mod run;
 mod signals;
@@ -36,7 +39,10 @@ Claude Vivarium (Rust version)
       --renderer gpu|cpu             default: GPU, or CPU when there is no real graphics card
   claude-vivarium-rs daemon [--idle SECONDS] [--now]   idle watcher (Linux, macOS)
   claude-vivarium-rs selftest [--out DIR]     check fonts, sessions, graphics; write PNGs of all themes
-  claude-vivarium-rs sessions [--demo] [--watch]
+  claude-vivarium-rs sessions [--demo] [--watch] [--remote]   --remote: with the [remote] hosts
+  claude-vivarium-rs sessions --stream [--claude-dir DIR]     for another computer's screensaver (SSH)
+  claude-vivarium-rs share --out FILE [--claude-dir DIR]      keep the state in FILE (service as another user)
+  claude-vivarium-rs sessions --follow FILE|DIR               like --stream, from the file(s) of share
   claude-vivarium-rs render --demo --sysmon --themes all --times 6,24 --size 1920x1200 --out preview
   claude-vivarium-rs bench --theme meerkats --seconds 30 [--fps 25] [--size 1680x1050] [--fullscreen]
 ";
@@ -74,24 +80,132 @@ fn options(args: &Args, cfg: &Config, mode: Mode) -> Result<Options, String> {
         shot,
         seed: None,
         open_picker: args.flag("--picker"),
+        remote_hosts: if args.flag("--no-remote") { Vec::new() } else { cfg.remote_hosts.clone() },
+        remote_command: cfg.remote_command.clone(),
+        remote_identity: cfg.remote_identity.clone(),
     })
 }
 
-fn sessions_cmd(args: &Args) -> Result<(), String> {
-    let mut reader = vivarium_core::sessions::Reader::new();
+fn sessions_cmd(args: &Args, cfg: &Config) -> Result<(), String> {
+    use vivarium_core::sessions;
+    if let Some(dir) = args.value("--claude-dir") {
+        sessions::set_claude_dir(PathBuf::from(dir));
+    }
+    let mut reader = sessions::Reader::new();
     let start = std::time::Instant::now();
+    if args.flag("--stream") {
+        return stream(&mut reader, args.flag("--demo"));
+    }
+    if let Some(file) = args.value("--follow") {
+        return follow(std::path::Path::new(file));
+    }
+    let remote = if args.flag("--remote") && !args.flag("--demo") {
+        let r = remote::Remote::start(&cfg.remote_hosts, &cfg.remote_command, &cfg.remote_identity);
+        if r.is_none() {
+            return Err(format!("--remote: no hosts in the [remote] section of {}", config::path().display()));
+        }
+        r
+    } else {
+        None
+    };
+    if let Some(r) = &remote {
+        while !r.settled() && start.elapsed().as_secs() < 15 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
     loop {
-        let data = if args.flag("--demo") {
-            vivarium_core::sessions::demo_sessions(start.elapsed().as_secs_f64())
-        } else {
-            reader.read()
-        };
-        println!("{}", vivarium_core::sessions::to_json(&data));
+        let mut data =
+            if args.flag("--demo") { sessions::demo_sessions(start.elapsed().as_secs_f64()) } else { reader.read() };
+        if let Some(r) = &remote {
+            data.extend(r.sessions());
+        }
+        println!("{}", sessions::to_json(&data));
         if !args.flag("--watch") {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
-        print!("\x1b[2J\x1b[H");
+        print!("[2J[H");
+    }
+}
+
+/// `sessions --stream`: a line whenever something changed, at least every few seconds (so the other
+/// side notices a dead connection); ends when the other side goes away.
+fn stream(reader: &mut vivarium_core::sessions::Reader, demo: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    publish(reader, demo, |line| writeln!(out, "{line}").and_then(|_| out.flush()).is_ok())
+}
+
+/// Read the sessions every second and hand a `stream_line` to `send` whenever something changed, at
+/// least every `KEEPALIVE` seconds. Ends when `send` returns false.
+fn publish(reader: &mut vivarium_core::sessions::Reader, demo: bool, mut send: impl FnMut(&str) -> bool) -> Result<(), String> {
+    use vivarium_core::sessions;
+    let start = std::time::Instant::now();
+    let mut last: Option<(Vec<std::rc::Rc<sessions::Session>>, std::time::Instant)> = None;
+    loop {
+        let data = if demo { sessions::demo_sessions(start.elapsed().as_secs_f64()) } else { reader.read() };
+        let due = match &last {
+            Some((prev, at)) => *prev != data || at.elapsed().as_secs_f64() >= remote::KEEPALIVE,
+            None => true,
+        };
+        if due {
+            if !send(&sessions::stream_line(&data)) {
+                return Ok(());
+            }
+            last = Some((data, std::time::Instant::now()));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// `share --out FILE`: keep the session state in FILE (one `stream_line`, replaced atomically), for
+/// `sessions --follow FILE` of another user. Runs as the systemd service claude-vivarium-share@USER,
+/// so the user whose sessions these are never has to log in.
+fn share_cmd(args: &Args) -> Result<(), String> {
+    use vivarium_core::sessions;
+    if let Some(dir) = args.value("--claude-dir") {
+        sessions::set_claude_dir(PathBuf::from(dir));
+    }
+    let out = PathBuf::from(args.value("--out").ok_or("share: --out FILE is missing")?);
+    let tmp = out.with_extension("tmp");
+    let mut reader = sessions::Reader::new();
+    let mut failed = false;
+    publish(&mut reader, args.flag("--demo"), |line| {
+        let ok = std::fs::write(&tmp, format!("{line}\n")).and_then(|_| std::fs::rename(&tmp, &out));
+        match ok {
+            Ok(()) => failed = false,
+            Err(e) if !failed => {
+                platform::log(&format!("share: cannot write {}: {e}", out.display()));
+                failed = true;
+            }
+            Err(_) => {}
+        }
+        true
+    })
+}
+
+/// `sessions --follow FILE|DIR`: send what `share` keeps in FILE (or in DIR/<user>/sessions.json for
+/// every user), like `--stream`, or an error line when the share service has stopped.
+fn follow(path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    use vivarium_core::sessions;
+    let mut out = std::io::stdout().lock();
+    let mut last: Option<(String, std::time::Instant)> = None;
+    loop {
+        let line = sessions::read_shared(path, 3.0 * remote::KEEPALIVE);
+        // the content without the time stamp decides whether it is new
+        let key = line.split_once(",\"sessions\"").map(|(_, rest)| rest.to_string()).unwrap_or_else(|| line.clone());
+        let due = match &last {
+            Some((prev, at)) => *prev != key || at.elapsed().as_secs_f64() >= remote::KEEPALIVE,
+            None => true,
+        };
+        if due {
+            if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+                return Ok(());
+            }
+            last = Some((key, std::time::Instant::now()));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 
@@ -205,7 +319,8 @@ fn dispatch(list: Vec<String>) -> Result<(), String> {
         "windowed" => run::run(options(&args, &cfg, Mode::Windowed)?),
         "daemon" => platform::os::daemon(&args),
         "selftest" => selftest(&args),
-        "sessions" => sessions_cmd(&args),
+        "sessions" => sessions_cmd(&args, &cfg),
+        "share" => share_cmd(&args),
         "render" => render::render(&args),
         "bench" => bench(&args, &cfg),
         "record" | "now" | "install" | "uninstall" | "hotkey-test" => platform::os::extra(first.trim_start_matches("--"), &cfg),
