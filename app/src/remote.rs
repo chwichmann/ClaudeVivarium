@@ -18,8 +18,14 @@ use crate::platform::log;
 /// least every `KEEPALIVE` seconds)
 const STALE: f64 = 20.0;
 pub const KEEPALIVE: f64 = 5.0;
-/// What runs on the other computer unless the settings say otherwise.
-const DEFAULT_COMMAND: &str = "PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\" exec claude-vivarium-rs sessions --stream";
+/// What runs on the other computer unless the settings or a forced command say otherwise: what the
+/// share service keeps (sessions of another user) if there is such a folder, else the login's own.
+const DEFAULT_COMMAND: &str = concat!(
+    "PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; ",
+    "if [ -r /run/claude-vivarium ] && [ -x /run/claude-vivarium ]; ",
+    "then exec claude-vivarium-rs sessions --follow /run/claude-vivarium; ",
+    "else exec claude-vivarium-rs sessions --stream; fi"
+);
 
 #[derive(Default)]
 struct HostState {
@@ -53,7 +59,9 @@ fn ssh_command(target: &str, command: &str, identity: &str) -> Command {
             Some(rest) => sessions::home_dir().join(rest),
             None => identity.into(),
         };
-        c.arg("-i").arg(key).args(["-o", "IdentitiesOnly=yes"]);
+        // no agent: it would offer its keys first - e.g. the normal, unrestricted key of the same login,
+        // whose session would then run the default command instead of the key's forced one
+        c.arg("-i").arg(key).args(["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"]);
     }
     c.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10"])
         .args(["-o", "ServerAliveCountMax=3", "--", target, command])

@@ -210,6 +210,9 @@ identity = ~/.ssh/claude_vivarium_ed25519
 command =                              # what runs there; a forced command in authorized_keys wins
 ```
 
+With `identity` set, ssh does not use the ssh-agent for these connections: an agent offers its keys
+first, and the normal (unrestricted) key of the same login would win over the limited one.
+
 Prompts and answers travel over the (encrypted) SSH connection; `hide_text = true` keeps them off the
 screen. `--no-remote` starts the screensaver without the remote hosts. Undo: delete the
 `claude-vivarium` line from `~/.ssh/authorized_keys` on the server and, if used,
