@@ -73,6 +73,8 @@ pub struct Options {
     pub remote_hosts: Vec<String>,
     pub remote_command: String,
     pub remote_identity: String,
+    /// seconds per computer in the CPU panel (0 = only this one)
+    pub remote_monitor_seconds: f64,
 }
 
 enum Screen {
@@ -286,6 +288,7 @@ impl App {
             Some(f) => Some(f.clone()),
             None => self.monitor.as_mut().and_then(|m| m.get()),
         };
+        let system = self.rotate_system(system);
         for (i, v) in self.views.iter_mut().enumerate() {
             if let Some(show) = v.show.as_mut() {
                 show.set_sessions(&data);
@@ -294,6 +297,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The CPU panel takes turns: this computer, then every remote host that sends its figures, each
+    /// for `remote_monitor_seconds`. Without such hosts it stays on this computer, without a name.
+    fn rotate_system(&self, own: Option<Rc<sysmon::SysData>>) -> Option<Rc<sysmon::SysData>> {
+        let (Some(r), true) = (&self.remote, self.o.remote_monitor_seconds > 0.0) else { return own };
+        let others = r.systems();
+        if others.is_empty() {
+            return own;
+        }
+        let mut all: Vec<Rc<sysmon::SysData>> = Vec::new();
+        if let Some(o) = own {
+            all.push(Rc::new(sysmon::SysData { host: "this computer".into(), ..(*o).clone() }));
+        }
+        all.extend(others);
+        let i = (self.secs() / self.o.remote_monitor_seconds) as usize % all.len();
+        Some(all[i].clone())
     }
 
     // ------------------------------------------------------------------ wake = lock, then close

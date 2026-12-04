@@ -106,6 +106,7 @@ impl ActorT<Terrarium> for Chameleon {
 
     fn mv(&mut self, env: &mut Env, world: &mut Terrarium, others: &[Other], dt: f64, t: f64, target: Option<(f64, f64)>) {
         let (st, s) = (self.b.state(), env.s);
+        self.b.follow_young(s, dt, t);
         if world.branches.is_empty() {
             return;
         }
@@ -162,13 +163,11 @@ impl ActorT<Terrarium> for Chameleon {
 
     fn companion_spots(&self, _env: &Env, _t: f64) -> Vec<(f64, f64, f64)> {
         let Some(branch) = &self.branch else { return Vec::new() };
-        let n = self.b.info.subagents.len();
-        let back = if self.b.face >= 0.0 { -1.0 } else { 1.0 };
-        (0..n)
-            .map(|i| {
-                let x = self.b.x + back * self.b.radius * (1.4 + i as f64 * 0.85);
-                (x, branch.y_at(x) - self.b.radius * Self::COMPANION_SCALE * 0.5, 0.0)
-            })
+        // the young crawl after the parent (see Base::follow_young) - on the branch, so only x counts
+        self.b
+            .trail_spots(0.0)
+            .into_iter()
+            .map(|(x, _, ang)| (x, branch.y_at(x) - self.b.radius * Self::COMPANION_SCALE * 0.5, ang))
             .collect()
     }
 

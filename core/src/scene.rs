@@ -160,6 +160,9 @@ pub struct Base {
     /// 0..1 little jump after a tool call
     pub hop: f64,
     pub moving: f64,
+    /// Walker: the young (sub-agents) trotting behind - x, y, face. They walk to their places, so
+    /// they go round the parent when it turns instead of jumping to its other side.
+    pub young: Vec<(f64, f64, f64)>,
 }
 
 impl Base {
@@ -299,18 +302,44 @@ impl Base {
             .collect()
     }
 
-    /// Walker: on the ground the young ones trot along behind the parent, like ducklings.
-    pub fn trail_spots(&self, t: f64) -> Vec<(f64, f64, f64)> {
+    /// Walker: on the ground the young ones trot along behind the parent, like ducklings. Returns
+    /// (x, y, angle) with the angle saying which way each one faces (see `draw_companions`).
+    pub fn trail_spots(&self, _t: f64) -> Vec<(f64, f64, f64)> {
+        self.young.iter().map(|&(x, y, face)| (x, y, if face >= 0.0 { -std::f64::consts::FRAC_PI_2 } else { std::f64::consts::FRAC_PI_2 })).collect()
+    }
+
+    /// Move the young towards their places behind the parent (called every frame for walkers).
+    /// One on the wrong side - the parent has turned round - goes round in front of it.
+    pub fn follow_young(&mut self, s: f64, dt: f64, t: f64) {
         let n = self.info.subagents.len();
         let r = self.radius;
+        let (px, py) = (self.x, self.y);
+        self.young.truncate(n);
+        while self.young.len() < n {
+            let fi = self.young.len() as f64;
+            self.young.push((px - self.face.signum() * r * (1.25 + fi * 0.75), py + r * 0.25, self.face));
+        }
         let back = if self.face >= 0.0 { -1.0 } else { 1.0 };
-        (0..n)
-            .map(|i| {
-                let fi = i as f64;
-                let wob = (t * 3.0 + fi * 1.7 + self.seed).sin() * r * 0.08;
-                (self.x + back * r * (1.25 + fi * 0.75) + wob, self.y + r * (0.25 + 0.18 * (i % 2) as f64), 0.0)
-            })
-            .collect()
+        for (i, k) in self.young.iter_mut().enumerate() {
+            let fi = i as f64;
+            let wob = (t * 3.0 + fi * 1.7 + self.seed).sin() * r * 0.08;
+            let mut goal = (px + back * r * (1.25 + fi * 0.75) + wob, py + r * (0.25 + 0.18 * (i % 2) as f64));
+            if (k.0 - px) * back < r * 0.6 {
+                goal.1 = py + r * (0.85 + 0.2 * fi.min(3.0)); // not behind yet: the way round in front
+            }
+            let (dx, dy) = (goal.0 - k.0, goal.1 - k.1);
+            let d = hypot(dx, dy);
+            if d > 2.0 * s {
+                let sp = (240.0 * s).min(d * 4.0 + 10.0 * s);
+                k.0 += dx / d * sp.min(d / dt.max(1e-3)) * dt;
+                k.1 += dy / d * sp.min(d / dt.max(1e-3)) * dt;
+                if dx.abs() > 3.0 * s {
+                    k.2 = lerp(k.2, dx.signum(), (dt * 8.0).min(1.0));
+                }
+            } else {
+                k.2 = lerp(k.2, self.face, (dt * 4.0).min(1.0)); // in place: look where the parent looks
+            }
+        }
     }
 }
 
@@ -463,7 +492,7 @@ pub struct SceneOpts {
 }
 
 /// What the monitor panel was drawn from (time, samples, last values, scale).
-type SysKey = (u64, usize, u64, u64, u64);
+type SysKey = (u64, usize, u64, u64, u64, u64);
 
 struct Label {
     lines: Vec<(Rc<TextLayout>, Rgb, f64)>,
@@ -551,6 +580,7 @@ impl<T: Theme> Stage<T> {
             graze: 0.0,
             hop: 0.0,
             moving: 0.0,
+            young: Vec::new(),
             info,
         }
     }
@@ -581,6 +611,7 @@ impl<T: Theme> Stage<T> {
         if <T::Actor as ActorT<T>>::WALKER {
             let k = a.base().depth_scale(&self.env);
             a.base_mut().radius *= k;
+            a.base_mut().follow_young(s, dt, t);
         }
         let mut fresh: Vec<String> = Vec::new();
         {
@@ -760,6 +791,12 @@ impl<T: Theme> Stage<T> {
             d.cpu.last().copied().unwrap_or(0.0).to_bits(),
             d.mem.last().copied().unwrap_or(0.0).to_bits(),
             self.env.s.to_bits(),
+            {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                d.host.hash(&mut h);
+                h.finish()
+            },
         );
         if self.sys_cache.as_ref().map(|c| c.0) != Some(key) {
             let s = self.env.s;
@@ -982,6 +1019,13 @@ fn paint_sysmon(cr: &mut Canvas, x: f64, y: f64, w: f64, h: f64, s: f64, d: &Sys
     }
     let foot = text::layout("last 30 min", 11.0 * s, weight::NORMAL, None);
     text::show(cr, &foot, x + pad, yy - 6.0 * s, (0.7, 0.75, 0.85), 0.45, 0.0);
+    if !d.host.is_empty() {
+        // which computer (the panel takes turns between this one and the remote hosts)
+        let max_w = (w - 2.0 * pad - foot.get_pixel_size().0 - 12.0 * s).max(20.0 * s);
+        let name = text::layout(&d.host, 11.0 * s, weight::SEMIBOLD, Some(max_w));
+        let (nw, _) = name.get_pixel_size();
+        text::show(cr, &name, x + w - pad - nw, yy - 6.0 * s, (0.85, 0.9, 1.0), 0.8, 0.0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

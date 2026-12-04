@@ -83,6 +83,7 @@ fn options(args: &Args, cfg: &Config, mode: Mode) -> Result<Options, String> {
         remote_hosts: if args.flag("--no-remote") { Vec::new() } else { cfg.remote_hosts.clone() },
         remote_command: cfg.remote_command.clone(),
         remote_identity: cfg.remote_identity.clone(),
+        remote_monitor_seconds: cfg.remote_monitor_seconds,
     })
 }
 
@@ -133,7 +134,8 @@ fn sessions_cmd(args: &Args, cfg: &Config) -> Result<(), String> {
 fn stream(reader: &mut vivarium_core::sessions::Reader, demo: bool) -> Result<(), String> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    publish(reader, demo, |line| writeln!(out, "{line}").and_then(|_| out.flush()).is_ok())
+    let mut sys = vivarium_core::sysmon::Feed::start(); // CPU / memory of this computer for the other side
+    publish(reader, demo, |line| writeln!(out, "{}", sys.attach(line)).and_then(|_| out.flush()).is_ok())
 }
 
 /// Read the sessions every second and hand a `stream_line` to `send` whenever something changed, at
@@ -190,6 +192,8 @@ fn follow(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     use vivarium_core::sessions;
     let mut out = std::io::stdout().lock();
+    // CPU / memory are the same for every user: sampled here, not by the share service
+    let mut sys = vivarium_core::sysmon::Feed::start();
     let mut last: Option<(String, std::time::Instant)> = None;
     loop {
         let line = sessions::read_shared(path, 3.0 * remote::KEEPALIVE);
@@ -200,7 +204,7 @@ fn follow(path: &std::path::Path) -> Result<(), String> {
             None => true,
         };
         if due {
-            if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+            if writeln!(out, "{}", sys.attach(&line)).and_then(|_| out.flush()).is_err() {
                 return Ok(());
             }
             last = Some((key, std::time::Instant::now()));

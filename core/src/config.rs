@@ -73,6 +73,10 @@ identity =
 # What runs on the other computer. Empty = claude-vivarium-rs from ~/.local/bin or the PATH.
 # A forced command in the server's authorized_keys replaces this anyway.
 command =
+
+# The CPU / memory panel (system_monitor) switches between this computer and every host above after
+# this many seconds. 0 = the panel shows only this computer.
+monitor_seconds = 10
 ";
 
 /// Which monitors show the vivarium (the others stay black).
@@ -113,6 +117,8 @@ pub struct Config {
     pub remote_command: String,
     /// [remote] identity: SSH key file (empty = ssh's choice)
     pub remote_identity: String,
+    /// [remote] monitor_seconds: the CPU panel switches between the computers (0 = only this one)
+    pub remote_monitor_seconds: f64,
 }
 
 impl Default for Config {
@@ -131,6 +137,7 @@ impl Default for Config {
             remote_hosts: Vec::new(),
             remote_command: String::new(),
             remote_identity: String::new(),
+            remote_monitor_seconds: 10.0,
         }
     }
 }
@@ -237,6 +244,9 @@ pub fn parse(text: &str) -> Config {
     }
     if let Some(v) = remote.get("identity") {
         cfg.remote_identity = v.trim().to_string();
+    }
+    if let Some(v) = remote.get("monitor_seconds").and_then(|v| v.trim().parse::<f64>().ok()) {
+        cfg.remote_monitor_seconds = v.max(0.0);
     }
     cfg
 }

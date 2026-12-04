@@ -21,6 +21,8 @@ pub struct SysData {
     pub cpu: Vec<f64>,
     pub mem: Vec<f64>,
     pub mem_total: f64,
+    /// which computer: empty = this one (no name shown), else the name shown in the panel
+    pub host: String,
 }
 
 pub fn path() -> PathBuf {
@@ -220,7 +222,8 @@ impl Sampler {
             time: self.last,
             cpu: self.cpu.clone(),
             mem: self.mem.clone(),
-            mem_total: self.mem_total,
+                mem_total: self.mem_total,
+            host: String::new(),
         }
     }
 
@@ -257,6 +260,7 @@ pub fn load(max_age: f64) -> Option<SysData> {
         cpu: list("cpu"),
         mem: list("mem"),
         mem_total: d.get("mem_total").and_then(Value::as_f64).unwrap_or(0.0),
+        host: String::new(),
     })
 }
 
@@ -305,5 +309,137 @@ pub fn fake() -> SysData {
         })
         .collect();
     let mem = (0..360).map(|i| (6.2 + 1.5 * (i as f64 / 70.0).sin() + 0.002 * i as f64) * gib).collect();
-    SysData { interval: INTERVAL as f64, time: now(), cpu, mem, mem_total: 15.4 * gib }
+    SysData { interval: INTERVAL as f64, time: now(), cpu, mem, mem_total: 15.4 * gib, host: String::new() }
+}
+
+// --------------------------------------------------------------------------- over SSH
+// `sessions --stream` / `--follow` add a "sys" field to every line: the newest samples (the first line
+// of a connection the whole history), in the sender's clock. The other side keeps its own 30-minute
+// history per host from these (`merge`), so a reconnect neither loses nor doubles samples.
+
+/// Samples taken in a background thread for the lines of `sessions --stream`.
+pub struct Feed {
+    data: std::sync::Arc<std::sync::Mutex<SysData>>,
+    sent_all: bool,
+}
+
+impl Feed {
+    pub fn start() -> Feed {
+        let data = std::sync::Arc::new(std::sync::Mutex::new(SysData::default()));
+        let shared = data.clone();
+        std::thread::spawn(move || {
+            let mut s = Sampler::resumed(); // history of the daemon, if one runs there
+            loop {
+                s.sample();
+                *shared.lock().unwrap() = s.data();
+                std::thread::sleep(std::time::Duration::from_secs(INTERVAL));
+            }
+        });
+        Feed { data, sent_all: false }
+    }
+
+    /// The "sys" field for the next line: everything the first time, then the last few samples
+    /// (lines go out at least every few seconds, so a few are enough not to miss one).
+    pub fn field(&mut self) -> Option<Value> {
+        let d = self.data.lock().unwrap().clone();
+        if d.cpu.is_empty() {
+            return None;
+        }
+        let keep = if self.sent_all { 3 } else { HISTORY };
+        self.sent_all = true;
+        let tail = |v: &[f64]| v[v.len().saturating_sub(keep)..].to_vec();
+        Some(serde_json::json!({
+            "time": d.time, "interval": d.interval, "cpu": tail(&d.cpu), "mem": tail(&d.mem), "mem_total": d.mem_total,
+        }))
+    }
+
+    /// `line` (a stream line) with the "sys" field added.
+    pub fn attach(&mut self, line: &str) -> String {
+        let Some(sys) = self.field() else { return line.to_string() };
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(mut o)) => {
+                o.insert("sys".into(), sys);
+                Value::Object(o).to_string()
+            }
+            _ => line.to_string(),
+        }
+    }
+}
+
+/// The "sys" field of a stream line, times moved to this computer's clock. None = no such field.
+pub fn parse_stream(line: &str) -> Option<SysData> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let shift = now() - v.get("now")?.as_f64()?;
+    let sys = v.get("sys")?;
+    let list = |k: &str| -> Vec<f64> {
+        sys.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default()
+    };
+    let (cpu, mem) = (list("cpu"), list("mem"));
+    if cpu.is_empty() || cpu.len() != mem.len() {
+        return None;
+    }
+    Some(SysData {
+        interval: sys.get("interval").and_then(Value::as_f64).filter(|i| *i > 0.0).unwrap_or(INTERVAL as f64),
+        time: sys.get("time")?.as_f64()? + shift,
+        cpu,
+        mem,
+        mem_total: sys.get("mem_total").and_then(Value::as_f64).unwrap_or(0.0),
+        host: String::new(),
+    })
+}
+
+/// Add the samples of `new` that `hist` does not have yet (the newest sample of `new` is at
+/// `new.time`, each before it one interval earlier).
+pub fn merge(hist: &mut SysData, new: &SysData) {
+    let n = new.cpu.len();
+    let have = if hist.cpu.is_empty() { f64::MIN } else { hist.time + new.interval / 2.0 };
+    for i in 0..n {
+        let t = new.time - (n - 1 - i) as f64 * new.interval;
+        if t > have {
+            hist.cpu.push(new.cpu[i]);
+            hist.mem.push(new.mem[i]);
+        }
+    }
+    for v in [&mut hist.cpu, &mut hist.mem] {
+        if v.len() > HISTORY {
+            v.drain(..v.len() - HISTORY);
+        }
+    }
+    if new.time > hist.time {
+        hist.time = new.time;
+    }
+    hist.interval = new.interval;
+    hist.mem_total = new.mem_total;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_and_merge() {
+        let mut feed = Feed { data: std::sync::Arc::new(std::sync::Mutex::new(fake())), sent_all: false };
+        let line = feed.attach(&format!(r#"{{"v":1,"now":{},"sessions":[]}}"#, now()));
+        let first = parse_stream(&line).unwrap();
+        assert_eq!(first.cpu.len(), HISTORY);
+        let mut hist = SysData::default();
+        merge(&mut hist, &first);
+        assert_eq!(hist.cpu.len(), first.cpu.len());
+        // the same samples again: nothing new
+        let again = parse_stream(&feed.attach(&format!(r#"{{"v":1,"now":{},"sessions":[]}}"#, now()))).unwrap();
+        assert_eq!(again.cpu.len(), 3);
+        merge(&mut hist, &again);
+        assert_eq!(hist.cpu.len(), first.cpu.len());
+        // one newer sample
+        let mut next = again.clone();
+        next.time += INTERVAL as f64;
+        next.cpu.push(42.0);
+        next.mem.push(1.0);
+        next.cpu.remove(0);
+        next.mem.remove(0);
+        merge(&mut hist, &next);
+        assert_eq!(hist.cpu.last(), Some(&42.0));
+        assert!(hist.cpu.len() <= HISTORY);
+        assert!(parse_stream(r#"{"v":1,"now":1,"sessions":[]}"#).is_none());
+    }
 }

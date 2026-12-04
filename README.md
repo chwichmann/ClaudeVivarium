@@ -208,7 +208,14 @@ In the settings:
 hosts = sunserver                      # ssh targets (Host names or user@host), comma-separated
 identity = ~/.ssh/claude_vivarium_ed25519
 command =                              # what runs there; a forced command in authorized_keys wins
+monitor_seconds = 10                   # CPU panel: seconds per computer, 0 = only this one
 ```
+
+The same connection also brings the server's CPU and memory (sampled there every 5 seconds; the
+first line after connecting carries the last 30 minutes if the screensaver runs on the server too).
+The CPU / memory panel then takes turns: this computer, then each server, `monitor_seconds` each, with
+the computer's name in its bottom corner. A server whose program is older (no figures) is skipped.
+The server needs the new program for this: run `setup-remote.sh` again.
 
 With `identity` set, ssh does not use the ssh-agent for these connections: an agent offers its keys
 first, and the normal (unrestricted) key of the same login would win over the limited one.

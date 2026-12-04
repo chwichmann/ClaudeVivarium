@@ -2244,6 +2244,10 @@ impl Theme for Capricorns {
         if pop > 0.01 {
             let peek = (t * 1.3).sin() * 5.0 * s * pop;
             let (bx, by) = (mx + 18.0 * s, my - 34.0 * s - pop * 36.0 * s);
+            // only above the foot of the rock: half-way up the body would hang out below it
+            cr.save();
+            cr.rectangle(mx - 80.0 * s, my - 200.0 * s, 160.0 * s, 198.0 * s);
+            cr.clip();
             cr.ellipse(bx, by + 30.0 * s, 15.0 * s, 28.0 * s);
             cr.set_source_rgb(0.52, 0.38, 0.24);
             cr.fill();
@@ -2263,6 +2267,7 @@ impl Theme for Capricorns {
             cr.circle(bx + peek * 1.4, by + 2.5 * s, 1.9 * s);
             cr.set_source_rgb(0.08, 0.06, 0.05);
             cr.fill();
+            cr.restore();
         }
         if let Some(rock) = &self.rock_pic {
             cr.picture(rock, (mx - 75.0 * s).round(), (my - 72.0 * s).round(), 1.0);

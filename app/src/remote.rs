@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vivarium_core::sessions::{self, Session, State};
+use vivarium_core::sysmon::{self, SysData};
 
 use crate::platform::log;
 
@@ -32,6 +33,9 @@ struct HostState {
     sessions: Vec<Session>,
     last: Option<Instant>,
     error: String,
+    /// CPU / memory history of that computer (kept across reconnects)
+    sys: SysData,
+    sys_last: Option<Instant>,
 }
 
 struct Host {
@@ -104,6 +108,12 @@ fn connect_once(host: &Host, command: &str, identity: &str, stop: &AtomicBool) -
                 break;
             }
             let Ok(line) = line else { break };
+            // also on error lines: the computer answers even when its sessions cannot be read
+            if let Some(d) = sysmon::parse_stream(&line) {
+                let mut st = host.state.lock().unwrap();
+                sysmon::merge(&mut st.sys, &d);
+                st.sys_last = Some(Instant::now());
+            }
             if let Some(why) = sessions::stream_error(&line) {
                 let mut st = host.state.lock().unwrap();
                 if st.error != why {
@@ -194,6 +204,19 @@ impl Remote {
             let st = h.state.lock().unwrap();
             st.last.is_some() || !st.error.is_empty()
         })
+    }
+
+    /// CPU / memory of every host that sent some within the last `STALE` seconds, in the order of
+    /// the settings (a host whose program is too old to send them is left out).
+    pub fn systems(&self) -> Vec<Rc<SysData>> {
+        self.hosts
+            .iter()
+            .filter_map(|h| {
+                let st = h.state.lock().unwrap();
+                let fresh = st.sys_last.is_some_and(|t| t.elapsed().as_secs_f64() < STALE);
+                (fresh && !st.sys.cpu.is_empty()).then(|| Rc::new(SysData { host: h.label.clone(), ..st.sys.clone() }))
+            })
+            .collect()
     }
 
     /// The sessions of all hosts; a host without fresh data shows as one "no connection" creature
